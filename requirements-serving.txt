@@ -10,3 +10,4 @@ cloudpickle==3.1.2
 fastapi==0.118.0
 starlette==0.48.0
 uvicorn==0.54.0
+prometheus-client==0.23.1

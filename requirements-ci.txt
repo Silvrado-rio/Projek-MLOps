@@ -1,3 +1,4 @@
 -r requirements-train.txt
 -r requirements-serving.txt
 pytest==8.4.2
+httpx==0.28.1
