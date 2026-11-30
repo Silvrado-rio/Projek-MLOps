@@ -5,8 +5,10 @@
 !src/__init__.py
 !src/api.py
 !src/bootstrap_model.py
+!src/monitoring.py
 !docker/
 !docker/start-tracking.sh
+!docker/Dockerfile.monitoring
 !models/
 !models/serving/
 !models/serving/**

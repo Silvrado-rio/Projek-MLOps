@@ -471,8 +471,9 @@ Referensi: [urutan startup dan healthcheck Docker Compose](https://docs.docker.c
 
 ## LK-10: MLflow Models serving dan tiga replika
 
-Konfigurasi utama `docker-compose.yaml` sekarang menjalankan satu MLflow tracking
-server dan tiga replika **server model bawaan MLflow**. API LK-10 menggunakan
+Konfigurasi utama `docker-compose.yaml` menjalankan satu MLflow tracking
+server dan tiga replika **server model bawaan MLflow**, kini ditambah monitoring
+seperti dijelaskan pada bagian terakhir. API LK-10 menggunakan
 `POST /invocations`, bukan `/predict` atau `/docs` milik FastAPI LK-09.
 Konfigurasi LK-09 tetap tersedia melalui `docker-compose.lk09.yaml`.
 
@@ -560,7 +561,7 @@ Konfigurasi default menggunakan:
 
 ```yaml
 api-service:
-  image: manhwa-growth-mlflow:lk10
+  image: manhwa-growth-mlflow:monitoring
   ports:
     - target: 8080
       host_ip: 127.0.0.1
@@ -627,3 +628,109 @@ LK-09, hentikan LK-10 terlebih dahulu karena keduanya menggunakan port tracking
 Referensi: [MLflow Models local serving](https://mlflow.org/docs/latest/ml/deployment/deploy-model-locally/),
 [MLflow build-docker](https://mlflow.org/docs/latest/api_reference/cli.html#mlflow-models-build-docker),
 [port dan jaringan Compose](https://docs.docker.com/compose/how-tos/networking/).
+
+## Monitoring operasional dengan Prometheus dan Grafana
+
+`docker-compose.yaml` menambahkan Prometheus dan Grafana pada jaringan yang sama.
+Image `manhwa-growth-mlflow:monitoring` diturunkan dari image model hasil
+`mlflow models build-docker` sebelumnya. `src/monitoring.py` memakai aplikasi
+scoring native MLflow 3.5.1 dan menambahkan instrumentasi, sehingga kontrak
+`POST /invocations`, `/ping`, serta bobot model tetap sama. Setiap replika memakai
+satu proses Uvicorn agar counter dan pengukuran sumber daya sesuai satu instansi.
+
+Jalankan pada **Ubuntu WSL**, dari direktori repositori:
+
+```bash
+cd /mnt/c/Projek-MLOps
+# Hanya diperlukan jika image dasar manhwa-growth-mlflow:lk10 belum tersedia.
+bash scripts/build_mlflow_image.sh
+docker compose up -d --build --scale api-service=3 --wait --wait-timeout 240
+python3 scripts/verify_lk10.py
+docker compose exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
+python3 -m scripts.simulate_load --seconds 180 --rps 12 --scenario baseline
+python3 -m scripts.verify_monitoring
+python3 -m scripts.simulate_load --seconds 180 --rps 12 --scenario shifted
+```
+
+Jika image dasar sudah tersedia, lewati skrip build pertama. Simulasi menawarkan
+12 request/detik total dan membagikannya bergantian langsung ke tiga endpoint
+replika, sekitar 4 request/detik per replika. Ini distribusi dari klien, tanpa
+load balancer. Setiap request memuat tiga baris; throughput request berbeda dari
+jumlah prediksi. `baseline` memeriksa keluaran terhadap prediksi referensi.
+`shifted` menambah `follows_growth_7d` sebesar 10 sebagai stress test sintetis
+agar perubahan skor melintasi bucket histogram. Data tersebut tidak
+masuk dataset training/evaluasi. Opsi `--output /path/hasil.json` menyimpan hasil
+beban atau verifikasi. Hasil ini bukan benchmark kapasitas maksimum.
+
+Buka dari browser Windows setelah layanan healthy:
+
+- [Dashboard Grafana](http://localhost:3000/d/manhwa-operations): datasource dan
+  11 panel dimuat otomatis dari `monitoring/grafana/`. Akses anonim dibatasi
+  sebagai Viewer dan port host hanya localhost, untuk demonstrasi lokal.
+- [Prometheus Targets](http://localhost:9090/targets): job `model` harus memiliki
+  tiga target berstatus UP dengan endpoint `/metrics`.
+- [Prometheus Alerts](http://localhost:9090/alerts): status aturan peringatan.
+
+`monitoring/prometheus.yml` memakai interval scrape 5 detik dan DNS service
+discovery nama `api-service` pada port 8080. Semua alamat replika ditemukan
+secara terpisah, termasuk saat IP atau jumlah replika berubah. Label `instance`
+berisi IP:port yang dapat berubah setelah kontainer dibuat ulang.
+
+| Metrik | Arti dan visualisasi |
+| --- | --- |
+| `model_requests_total{status}` | Counter POST `/invocations`, termasuk error. Rate 1 menit menjadi request/detik per replika; healthcheck dan scrape tidak ikut dihitung. |
+| `model_inference_seconds` | Histogram durasi `model.predict` per batch; panel P50/P95, tidak termasuk jaringan dan serialisasi HTTP. Quantile merupakan estimasi berdasarkan bucket. |
+| `process_cpu_seconds_total` | Rate dikali 100 menjadi persen CPU proses serving terhadap satu core. |
+| `process_resident_memory_bytes` | RAM resident (RSS) proses serving. CPU/RAM ini bukan total host atau pengukuran seluruh cgroup kontainer. |
+| `model_prediction_score` | Histogram skor per baris: perubahan log followers tujuh hari. Panel quantile dan proporsi kumulatif per bucket menunjukkan pergeseran distribusi keluaran. Nilai negatif valid untuk regresi ini. |
+
+Bucket skor dapat bernilai negatif, sehingga dashboard memakai rate bucket/count
+dan tidak memakai `rate(model_prediction_score_sum)`, karena jumlah skor dapat
+turun. Prometheus menyimpan data selama tujuh hari pada named volume; pengukuran
+tetap dapat dibuka setelah beban selesai dengan memilih rentang waktu pengujian.
+Grafik rate akan turun kembali setelah simulasi berakhir.
+Quantile histogram dapat menjadi kosong/NaN ketika tidak ada observasi pada
+jendela satu menit; jalankan simulasi kembali untuk melihat metrik latensi/skor.
+
+`monitoring/alerts.yml` menyediakan peringatan jika kurang dari tiga replika
+terpantau selama 30 detik, P95 inferensi melebihi 100 ms selama satu menit, atau
+rasio HTTP 5xx melebihi 5% selama satu menit. Dua ambang terakhir merupakan usulan
+demonstrasi, bukan SLA yang ditetapkan di LK-01. Status alert tersedia di
+Prometheus; pengiriman notifikasi eksternal belum dikonfigurasi. Alert jumlah
+replika mengikuti target tugas tiga instansi, jadi ubah aturan jika target operasi
+permanen berbeda.
+
+### Interpretasi model decay
+
+P95 meningkat bersamaan dengan CPU/RAM atau error mengindikasikan gangguan
+operasional. Pergeseran quantile atau proporsi bucket skor mengindikasikan
+perubahan distribusi prediksi yang perlu diselidiki bersama fitur input. Grafik
+tersebut tidak membuktikan penurunan akurasi atau concept drift; perubahan input
+yang wajar juga dapat menggeser skor.
+
+Kriteria kualitas proyek pada LK-01 adalah **MAE model <= 0,9 x MAE momentum**
+dan **NDCG@10 di atas baseline momentum serta total follows**, bukan akurasi
+klasifikasi. Untuk mengonfirmasi model decay, simpan prediksi beserta ID judul,
+waktu, dan versi model; setelah label t+7 matang, evaluasi MAE/NDCG@10 pada
+kelompok waktu yang sama dan bandingkan dengan baseline. Jika gagal, investigasi
+drift/kelengkapan data lalu jalankan ulang evaluasi dan promotion gate sebelum
+mengganti model. Dashboard ini belum menghitung MAE/NDCG live karena belum ada
+join log prediksi dengan label matang. Model demonstrasi tetap bertag
+`simulation_only=true` dan `deployment_ready=false`.
+
+Pengujian lokal (PowerShell, environment proyek):
+
+```powershell
+.\.venv-train\Scripts\python.exe -m pip install -r requirements-ci.txt
+.\.venv-train\Scripts\python.exe -m pytest -q
+```
+
+Pengujian monitoring memeriksa prediksi asli, request gagal, jumlah skor per baris,
+dan pengecualian `/ping` serta `/metrics` dari counter inferensi. Verifikasi live
+memeriksa target scrape, metrik tiap replika, aturan alert, datasource, dan panel
+Grafana. Untuk penghentian gunakan `docker compose down` tanpa `-v` agar volume
+registry, Prometheus, dan Grafana dipertahankan.
+
+Referensi: [Prometheus DNS discovery dan konfigurasi scrape](https://prometheus.io/docs/prometheus/latest/configuration/configuration/),
+[Prometheus Python client](https://prometheus.github.io/client_python/),
+[provisioning Grafana](https://grafana.com/docs/grafana/latest/administration/provisioning/).

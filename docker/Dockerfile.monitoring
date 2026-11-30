@@ -1,0 +1,5 @@
+FROM manhwa-growth-mlflow:lk10
+RUN pip install --no-cache-dir prometheus-client==0.23.1
+COPY src/monitoring.py /opt/mlflow/monitoring.py
+# One serving process per container keeps process metrics and counters local to a replica.
+ENTRYPOINT ["uvicorn", "monitoring:app", "--factory", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
